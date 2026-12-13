@@ -10,7 +10,9 @@ permissions:
   contents: write
 
 env:
-  FFMPEG_WIN_URL: https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip
+  # GitHub-hosted release asset (not gyan.dev directly) - CI runner IPs get
+  # blocked by gyan.dev's Cloudflare bot protection.
+  FFMPEG_WIN_URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip
 
 jobs:
   build-windows:
@@ -30,7 +32,7 @@ jobs:
         run: |
           curl -sL -o ffmpeg.zip "$FFMPEG_WIN_URL"
           tar -xf ffmpeg.zip
-          dir=$(find . -maxdepth 1 -iname "ffmpeg-*essentials_build" -type d | head -n1)
+          dir=$(find . -maxdepth 1 -iname "ffmpeg-master-latest-win64-gpl" -type d | head -n1)
           cp "$dir/bin/ffmpeg.exe" ./ffmpeg.exe
           cp "$dir/bin/ffprobe.exe" ./ffprobe.exe
 
@@ -107,7 +109,7 @@ jobs:
           </plist>
           EOF
           echo "Drag a video file onto CaptionExtractor.app to extract its captions." > "dist/How to use.txt"
-          tar --owner=0 --group=0 --mode='u+rwx,go+rx' -czf CaptionExtractor-Python-Mac.tar.gz -C dist "CaptionExtractor.app" "How to use.txt"
+          tar -czf CaptionExtractor-Python-Mac.tar.gz -C dist "CaptionExtractor.app" "How to use.txt"
 
       - uses: actions/upload-artifact@v4
         with:

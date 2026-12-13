@@ -16,9 +16,11 @@ import (
 const assetVersion = "v1"
 
 var (
-	numberLineRe = regexp.MustCompile(`^\d+$`)
-	tagRe        = regexp.MustCompile(`<[^>]+>`)
-	blankSplitRe = regexp.MustCompile(`\r?\n\s*\r?\n`)
+	numberLineRe  = regexp.MustCompile(`^\d+$`)
+	tagRe         = regexp.MustCompile(`<[^>]+>`)
+	assOverrideRe = regexp.MustCompile(`\{\\[^}]*\}`)
+	blankSplitRe  = regexp.MustCompile(`\r?\n\s*\r?\n`)
+	unsafeLangRe  = regexp.MustCompile(`[^A-Za-z0-9_-]`)
 )
 
 type ffprobeStream struct {
@@ -55,18 +57,24 @@ func main() {
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--lang":
-			if i+1 < len(args) {
-				i++
-				lang = args[i]
+			if i+1 >= len(args) {
+				finish(append(report, "Error: --lang requires a value."), true)
+				return
 			}
+			i++
+			lang = args[i]
 		case "--track":
-			if i+1 < len(args) {
-				i++
-				t, convErr := strconv.Atoi(args[i])
-				if convErr == nil {
-					track = t
-				}
+			if i+1 >= len(args) {
+				finish(append(report, "Error: --track requires a value."), true)
+				return
 			}
+			i++
+			t, convErr := strconv.Atoi(args[i])
+			if convErr != nil {
+				finish(append(report, fmt.Sprintf("Error: --track value %q is not a number.", args[i])), true)
+				return
+			}
+			track = t
 		default:
 			videos = append(videos, args[i])
 		}
@@ -79,8 +87,9 @@ func main() {
 	}
 
 	hadError := false
+	usedPaths := map[string]bool{}
 	for _, v := range videos {
-		lines, err := processVideo(ffmpegPath, ffprobePath, v, lang, track)
+		lines, err := processVideo(ffmpegPath, ffprobePath, v, lang, track, usedPaths)
 		report = append(report, lines...)
 		if err != nil {
 			hadError = true
@@ -90,7 +99,7 @@ func main() {
 	finish(report, hadError)
 }
 
-func processVideo(ffmpegPath, ffprobePath, videoArg, lang string, track int) ([]string, error) {
+func processVideo(ffmpegPath, ffprobePath, videoArg, lang string, track int, usedPaths map[string]bool) ([]string, error) {
 	var lines []string
 	videoPath, err := filepath.Abs(videoArg)
 	if err != nil {
@@ -121,7 +130,7 @@ func processVideo(ffmpegPath, ffprobePath, videoArg, lang string, track int) ([]
 	}
 
 	codec := chosen.CodecName
-	langTag := chosen.Tags["language"]
+	langTag := unsafeLangRe.ReplaceAllString(chosen.Tags["language"], "")
 	if langTag == "" {
 		langTag = "und"
 	}
@@ -134,8 +143,9 @@ func processVideo(ffmpegPath, ffprobePath, videoArg, lang string, track int) ([]
 
 	dir := filepath.Dir(videoPath)
 	base := strings.TrimSuffix(filepath.Base(videoPath), filepath.Ext(videoPath))
-	srtPath := filepath.Join(dir, fmt.Sprintf("%s.%s.srt", base, langTag))
-	txtPath := filepath.Join(dir, fmt.Sprintf("%s.%s.txt", base, langTag))
+	srtPath := uniquePath(filepath.Join(dir, fmt.Sprintf("%s.%s.srt", base, langTag)), usedPaths)
+	txtBase := strings.TrimSuffix(filepath.Base(srtPath), ".srt")
+	txtPath := uniquePath(filepath.Join(dir, txtBase+".txt"), usedPaths)
 
 	cmd := exec.Command(ffmpegPath,
 		"-y", "-v", "error",
@@ -209,26 +219,69 @@ func pickStream(streams []ffprobeStream, lang string, track int) (*ffprobeStream
 	return &streams[0], 0
 }
 
+// uniquePath returns path if it is free (not on disk and not already
+// claimed this run), otherwise a "name (1).ext", "name (2).ext", ... variant
+// that is, so a pre-existing file (such as a sidecar subtitle the user
+// already had) is never silently overwritten.
+func uniquePath(path string, usedPaths map[string]bool) string {
+	if !usedPaths[path] {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			usedPaths[path] = true
+			return path
+		}
+	}
+	dir := filepath.Dir(path)
+	ext := filepath.Ext(path)
+	base := strings.TrimSuffix(filepath.Base(path), ext)
+	for n := 1; ; n++ {
+		candidate := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", base, n, ext))
+		if usedPaths[candidate] {
+			continue
+		}
+		if _, err := os.Stat(candidate); os.IsNotExist(err) {
+			usedPaths[candidate] = true
+			return candidate
+		}
+	}
+}
+
+// srtToText converts SRT cues to plain text, keeping only the cue index
+// (first line, if numeric) and timing line (the one after it containing
+// "-->") out of the output - unlike a per-line filter, this does not drop
+// caption text that happens to be a bare number (e.g. a countdown "3") or
+// to contain "-->".
 func srtToText(content string) string {
 	blocks := blankSplitRe.Split(strings.TrimSpace(content), -1)
 	var out []string
 	var last string
 	for _, block := range blocks {
-		var textLines []string
+		var rawLines []string
 		for _, raw := range strings.Split(block, "\n") {
 			l := strings.TrimSpace(raw)
-			if l == "" {
-				continue
+			if l != "" {
+				rawLines = append(rawLines, l)
 			}
-			if numberLineRe.MatchString(l) || strings.Contains(l, "-->") {
-				continue
-			}
-			textLines = append(textLines, l)
 		}
+		if len(rawLines) == 0 {
+			continue
+		}
+		start := 0
+		if numberLineRe.MatchString(rawLines[0]) {
+			start = 1
+		}
+		if start < len(rawLines) && strings.Contains(rawLines[start], "-->") {
+			start++
+		}
+		textLines := rawLines[start:]
 		if len(textLines) == 0 {
 			continue
 		}
 		line := tagRe.ReplaceAllString(strings.Join(textLines, " "), "")
+		line = assOverrideRe.ReplaceAllString(line, "")
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
 		if line != last {
 			out = append(out, line)
 			last = line

@@ -18,12 +18,13 @@ convenient to get a hold of than the other:
 ## Option 1: Go build (`go/`)
 
 Built and packaged locally on this machine (Go cross-compiles to macOS from
-Windows without needing a Mac). Download links/files:
+Windows without needing a Mac to build the binary — see the note below about
+the one packaging step that does need a Mac). Download links/files:
 - `build/CaptionExtractor-Windows.zip`
 - `build/CaptionExtractor-Mac.tar.gz`
 
-These aren't checked into git (too large for a repo). See `go/README` build
-steps below if you need to rebuild them.
+These aren't checked into git (too large for a repo). See the build steps
+below if you need to rebuild them.
 
 ## Option 2: Python build, auto-built by GitHub Actions (`python/`)
 
@@ -62,11 +63,17 @@ cd go
 GOOS=windows GOARCH=amd64 go build -o ../build/win/CaptionExtractor.exe .
 GOOS=darwin  GOARCH=amd64 go build -o ../build/mac/CaptionExtractor .
 ```
-Then wrap the Mac binary as an app bundle (see git history / ask Claude —
-the executable bit must be forced when archiving since Windows filesystems
-don't track it):
+The Windows `.exe` is ready to zip up as-is.
+
+The Mac binary, on its own, is just a plain Unix executable — Finder drag-
+and-drop delivers dropped files as an Apple Event, not as argv, so a bare
+executable never sees them. It needs to be wrapped in an AppleScript droplet
+to work with drag-and-drop, and that wrapping step uses `osacompile`, which
+only exists on macOS — **run this part on an actual Mac** (cross-compiling
+the binary itself from Windows still works fine, as above):
 ```
-mkdir -p ../build/mac/CaptionExtractor.app/Contents/MacOS
-mv ../build/mac/CaptionExtractor ../build/mac/CaptionExtractor.app/Contents/MacOS/CaptionExtractor
+./package-mac.sh
 tar --owner=0 --group=0 --mode='u+rwx,go+rx' -czf ../build/CaptionExtractor-Mac.tar.gz -C ../build/mac "CaptionExtractor.app" "How to use.txt"
 ```
+If you don't have access to a Mac, use the Python build instead (below) —
+its GitHub Actions workflow builds and wraps it on a real macOS runner for you.

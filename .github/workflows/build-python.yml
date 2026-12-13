@@ -12,7 +12,7 @@ permissions:
 env:
   # GitHub-hosted release asset (not gyan.dev directly) - CI runner IPs get
   # blocked by gyan.dev's Cloudflare bot protection.
-  FFMPEG_WIN_URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip
+  FFMPEG_WIN_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip
 
 jobs:
   build-windows:
@@ -56,7 +56,10 @@ jobs:
           path: CaptionExtractor-Python-Windows.zip
 
   build-macos:
-    runs-on: macos-latest
+    # x86_64 runner (not macos-latest, which is arm64-only) so the built app
+    # runs on both Intel Macs and Apple Silicon (via Rosetta 2), matching the
+    # Go build's approach.
+    runs-on: macos-13
     steps:
       - uses: actions/checkout@v4
 
@@ -84,30 +87,38 @@ jobs:
             --add-binary "ffprobe:." \
             python/extract_captions.py
 
-      - name: Wrap as .app bundle
+      - name: Wrap as AppleScript droplet .app
         run: |
-          APP="dist/CaptionExtractor.app"
-          mkdir -p "$APP/Contents/MacOS"
-          mv dist/CaptionExtractor "$APP/Contents/MacOS/CaptionExtractor"
-          chmod +x "$APP/Contents/MacOS/CaptionExtractor"
-          cat > "$APP/Contents/Info.plist" << 'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key><string>CaptionExtractor</string>
-            <key>CFBundleDisplayName</key><string>Caption Extractor</string>
-            <key>CFBundleIdentifier</key><string>com.jamesonsadams.captionextractor.python</string>
-            <key>CFBundleVersion</key><string>1.0</string>
-            <key>CFBundleShortVersionString</key><string>1.0</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleExecutable</key><string>CaptionExtractor</string>
-            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-            <key>LSMinimumSystemVersion</key><string>10.13</string>
-            <key>NSHighResolutionCapable</key><true/>
-          </dict>
-          </plist>
+          # A plain Unix executable in Contents/MacOS has no Apple Event
+          # handler, so Finder drag-and-drop (which delivers dropped files
+          # as an "open documents" Apple Event, not argv) silently does
+          # nothing. Wrap the real CLI binary in an AppleScript droplet,
+          # which macOS gives a working Apple Event handler for free, and
+          # have it forward the dropped paths to the CLI as argv.
+          mkdir -p dist/clibin
+          mv dist/CaptionExtractor dist/clibin/CaptionExtractor-cli
+          chmod +x dist/clibin/CaptionExtractor-cli
+
+          cat > droplet.applescript << 'EOF'
+          on open theFiles
+          	set cliPath to (POSIX path of (path to me)) & "Contents/Resources/CaptionExtractor-cli"
+          	set argStr to ""
+          	repeat with f in theFiles
+          		set argStr to argStr & " " & quoted form of (POSIX path of f)
+          	end repeat
+          	do shell script quoted form of cliPath & argStr
+          end open
+
+          on run
+          	set cliPath to (POSIX path of (path to me)) & "Contents/Resources/CaptionExtractor-cli"
+          	do shell script quoted form of cliPath
+          end run
           EOF
+
+          osacompile -o "dist/CaptionExtractor.app" droplet.applescript
+          cp dist/clibin/CaptionExtractor-cli "dist/CaptionExtractor.app/Contents/Resources/CaptionExtractor-cli"
+          chmod +x "dist/CaptionExtractor.app/Contents/Resources/CaptionExtractor-cli"
+
           echo "Drag a video file onto CaptionExtractor.app to extract its captions." > "dist/How to use.txt"
           tar -czf CaptionExtractor-Python-Mac.tar.gz -C dist "CaptionExtractor.app" "How to use.txt"
 

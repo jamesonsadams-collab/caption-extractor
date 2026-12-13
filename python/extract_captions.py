@@ -68,7 +68,7 @@ def list_subtitle_streams(ffprobe: str, video_path: Path):
             "-of", "json",
             str(video_path),
         ],
-        capture_output=True, text=True,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if result.returncode != 0:
         raise RuntimeError(f"ffprobe failed: {result.stderr.strip()}")
@@ -92,25 +92,54 @@ def pick_stream(streams, lang, track):
     return streams[0]
 
 
+def unique_path(path: Path, used: set) -> Path:
+    """Return path if free (not on disk, not already claimed this run),
+    otherwise a 'name (1).ext', 'name (2).ext', ... variant, so a
+    pre-existing file is never silently overwritten."""
+    if path not in used and not path.exists():
+        used.add(path)
+        return path
+    n = 1
+    while True:
+        candidate = path.with_name(f"{path.stem} ({n}){path.suffix}")
+        if candidate not in used and not candidate.exists():
+            used.add(candidate)
+            return candidate
+        n += 1
+
+
 def srt_to_text(srt_path: Path) -> str:
+    """Convert SRT cues to plain text, stripping only the cue index (first
+    line, if numeric) and the timing line (the one after it containing
+    "-->") - not any line that merely looks like a number or contains
+    "-->", which could be real caption text."""
     content = srt_path.read_text(encoding="utf-8", errors="ignore")
     blocks = re.split(r"\n\s*\n", content.strip())
     lines_out = []
     seen = None
     for block in blocks:
-        lines = [l.strip() for l in block.splitlines() if l.strip()]
-        text_lines = [l for l in lines if not l.isdigit() and "-->" not in l]
+        raw_lines = [l.strip() for l in block.splitlines() if l.strip()]
+        if not raw_lines:
+            continue
+        start = 1 if raw_lines[0].isdigit() else 0
+        if start < len(raw_lines) and "-->" in raw_lines[start]:
+            start += 1
+        text_lines = raw_lines[start:]
         if not text_lines:
             continue
         line = " ".join(text_lines)
         line = re.sub(r"<[^>]+>", "", line)
+        line = re.sub(r"\{\\[^}]*\}", "", line)
+        line = line.strip()
+        if not line:
+            continue
         if line != seen:
             lines_out.append(line)
             seen = line
     return "\n".join(lines_out) + "\n"
 
 
-def extract_from_video(ffmpeg, ffprobe, video_path: Path, lang, track):
+def extract_from_video(ffmpeg, ffprobe, video_path: Path, lang, track, used: set):
     lines = [f"{video_path.name}:"]
     streams = list_subtitle_streams(ffprobe, video_path)
     if not streams:
@@ -131,7 +160,7 @@ def extract_from_video(ffmpeg, ffprobe, video_path: Path, lang, track):
         lines.append(f"  Skipping: '{codec}' is an image-based subtitle format (OCR not supported here).")
         return lines, False
 
-    srt_path = video_path.with_name(video_path.stem + f".{lang_tag}.srt")
+    srt_path = unique_path(video_path.with_name(video_path.stem + f".{lang_tag}.srt"), used)
     result = subprocess.run(
         [
             ffmpeg, "-y", "-v", "error",
@@ -140,13 +169,13 @@ def extract_from_video(ffmpeg, ffprobe, video_path: Path, lang, track):
             "-c:s", "srt",
             str(srt_path),
         ],
-        capture_output=True, text=True,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if result.returncode != 0:
         lines.append(f"  ffmpeg failed: {result.stderr.strip()}")
         return lines, True
 
-    txt_path = srt_path.with_suffix(".txt")
+    txt_path = unique_path(srt_path.with_suffix(".txt"), used)
     txt_path.write_text(srt_to_text(srt_path), encoding="utf-8")
     lines.append(f"  Wrote: {srt_path.name}")
     lines.append(f"  Wrote: {txt_path.name}")
@@ -189,6 +218,7 @@ def main():
     ffmpeg, ffprobe = check_dependencies()
 
     had_error = False
+    used_paths = set()
     for video_arg in args.videos:
         video_path = Path(video_arg).resolve()
         report.append("")
@@ -197,7 +227,7 @@ def main():
             had_error = True
             continue
         try:
-            lines, err = extract_from_video(ffmpeg, ffprobe, video_path, args.lang, args.track)
+            lines, err = extract_from_video(ffmpeg, ffprobe, video_path, args.lang, args.track, used_paths)
             report.extend(lines)
             had_error = had_error or err
         except Exception as e:

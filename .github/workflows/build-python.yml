@@ -1,0 +1,131 @@
+name: Build Python standalone apps
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+env:
+  FFMPEG_WIN_URL: https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+
+      - name: Download ffmpeg/ffprobe
+        shell: bash
+        run: |
+          curl -sL -o ffmpeg.zip "$FFMPEG_WIN_URL"
+          tar -xf ffmpeg.zip
+          dir=$(find . -maxdepth 1 -iname "ffmpeg-*essentials_build" -type d | head -n1)
+          cp "$dir/bin/ffmpeg.exe" ./ffmpeg.exe
+          cp "$dir/bin/ffprobe.exe" ./ffprobe.exe
+
+      - name: Build with PyInstaller
+        shell: bash
+        run: |
+          pyinstaller --onefile --name CaptionExtractor \
+            --add-binary "ffmpeg.exe;." \
+            --add-binary "ffprobe.exe;." \
+            python/extract_captions.py
+
+      - name: Package
+        shell: pwsh
+        run: |
+          "Drag a video file onto CaptionExtractor.exe to extract its captions." | Out-File -Encoding ascii "dist/How to use.txt"
+          Compress-Archive -Path "dist/CaptionExtractor.exe","dist/How to use.txt" -DestinationPath "CaptionExtractor-Python-Windows.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CaptionExtractor-Python-Windows
+          path: CaptionExtractor-Python-Windows.zip
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+
+      - name: Download ffmpeg/ffprobe
+        run: |
+          FFMPEG_URL=$(curl -s https://evermeet.cx/ffmpeg/info/ffmpeg/release | jq -r '.download.zip.url')
+          FFPROBE_URL=$(curl -s https://evermeet.cx/ffmpeg/info/ffprobe/release | jq -r '.download.zip.url')
+          curl -sL -o ffmpeg.zip "$FFMPEG_URL"
+          curl -sL -o ffprobe.zip "$FFPROBE_URL"
+          unzip -o ffmpeg.zip -d .
+          unzip -o ffprobe.zip -d .
+          chmod +x ffmpeg ffprobe
+
+      - name: Build with PyInstaller
+        run: |
+          pyinstaller --onefile --name CaptionExtractor \
+            --add-binary "ffmpeg:." \
+            --add-binary "ffprobe:." \
+            python/extract_captions.py
+
+      - name: Wrap as .app bundle
+        run: |
+          APP="dist/CaptionExtractor.app"
+          mkdir -p "$APP/Contents/MacOS"
+          mv dist/CaptionExtractor "$APP/Contents/MacOS/CaptionExtractor"
+          chmod +x "$APP/Contents/MacOS/CaptionExtractor"
+          cat > "$APP/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>CaptionExtractor</string>
+            <key>CFBundleDisplayName</key><string>Caption Extractor</string>
+            <key>CFBundleIdentifier</key><string>com.jamesonsadams.captionextractor.python</string>
+            <key>CFBundleVersion</key><string>1.0</string>
+            <key>CFBundleShortVersionString</key><string>1.0</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleExecutable</key><string>CaptionExtractor</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>LSMinimumSystemVersion</key><string>10.13</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          echo "Drag a video file onto CaptionExtractor.app to extract its captions." > "dist/How to use.txt"
+          tar --owner=0 --group=0 --mode='u+rwx,go+rx' -czf CaptionExtractor-Python-Mac.tar.gz -C dist "CaptionExtractor.app" "How to use.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CaptionExtractor-Python-Mac
+          path: CaptionExtractor-Python-Mac.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/CaptionExtractor-Python-Windows.zip
+            artifacts/CaptionExtractor-Python-Mac.tar.gz

@@ -1,0 +1,19 @@
+# Built release packages (large binaries) - built locally or via GitHub Actions, not checked in
+/build/
+
+# Embedded ffmpeg/ffprobe binaries for the Go build - fetched locally, not checked in
+/go/assets/win/*.exe
+/go/assets/mac/ffmpeg
+/go/assets/mac/ffprobe
+/go/.gocache/
+
+# Python build tooling output
+python/build/
+python/dist/
+python/*.spec
+__pycache__/
+*.pyc
+
+# Misc
+*.tmp
+vendor/

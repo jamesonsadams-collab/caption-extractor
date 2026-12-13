@@ -28,13 +28,13 @@ jobs:
         run: pip install pyinstaller
 
       - name: Download ffmpeg/ffprobe
-        shell: bash
+        shell: pwsh
         run: |
-          curl -sL -o ffmpeg.zip "$FFMPEG_WIN_URL"
-          tar -xf ffmpeg.zip
-          dir=$(find . -maxdepth 1 -iname "ffmpeg-master-latest-win64-gpl" -type d | head -n1)
-          cp "$dir/bin/ffmpeg.exe" ./ffmpeg.exe
-          cp "$dir/bin/ffprobe.exe" ./ffprobe.exe
+          Invoke-WebRequest -Uri $env:FFMPEG_WIN_URL -OutFile ffmpeg.zip
+          Expand-Archive -Path ffmpeg.zip -DestinationPath . -Force
+          $dir = Get-ChildItem -Directory -Filter "ffmpeg-master-latest-win64-gpl" | Select-Object -First 1
+          Copy-Item "$($dir.FullName)\bin\ffmpeg.exe" .\ffmpeg.exe
+          Copy-Item "$($dir.FullName)\bin\ffprobe.exe" .\ffprobe.exe
 
       - name: Build with PyInstaller
         shell: bash

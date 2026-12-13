@@ -55,10 +55,11 @@ jobs:
           name: CaptionExtractor-Python-Windows
           path: CaptionExtractor-Python-Windows.zip
 
-  build-macos:
-    # x86_64 runner (not macos-latest, which is arm64-only) so the built app
-    # runs on both Intel Macs and Apple Silicon (via Rosetta 2), matching the
-    # Go build's approach.
+  # Two native CLI builds (Intel x86_64 and Apple Silicon arm64), each with
+  # ffmpeg/ffprobe for its own architecture, merged into one universal .app
+  # by build-macos-app below - so there's no Rosetta dependency on Apple
+  # Silicon and no need to pick the "right" download.
+  build-macos-x86_64:
     runs-on: macos-13
     steps:
       - uses: actions/checkout@v4
@@ -70,7 +71,7 @@ jobs:
       - name: Install PyInstaller
         run: pip install pyinstaller
 
-      - name: Download ffmpeg/ffprobe
+      - name: Download ffmpeg/ffprobe (x86_64)
         run: |
           FFMPEG_URL=$(curl -s https://evermeet.cx/ffmpeg/info/ffmpeg/release | jq -r '.download.zip.url')
           FFPROBE_URL=$(curl -s https://evermeet.cx/ffmpeg/info/ffprobe/release | jq -r '.download.zip.url')
@@ -87,37 +88,119 @@ jobs:
             --add-binary "ffprobe:." \
             python/extract_captions.py
 
-      - name: Wrap as AppleScript droplet .app
+      - name: Package CLI for merge
+        run: |
+          mv dist/CaptionExtractor CaptionExtractor-cli-x86_64
+          chmod +x CaptionExtractor-cli-x86_64
+          tar -czf mac-cli-x86_64.tar.gz CaptionExtractor-cli-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-cli-x86_64
+          path: mac-cli-x86_64.tar.gz
+
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+
+      - name: Install native arm64 ffmpeg/ffprobe and bundle their dylibs
+        run: |
+          # evermeet.cx (used for x86_64 above) explicitly does not ship
+          # Apple Silicon builds, and BtbN (used for Windows) doesn't
+          # publish macOS builds at all, so Homebrew's native arm64 bottle
+          # is the source here - it's dynamically linked against dozens of
+          # dylibs, so dylibbundler copies those alongside and rewrites the
+          # binaries' load paths to be self-contained (@executable_path-
+          # relative), rather than relying on anything at a fixed Homebrew
+          # path on the end user's machine.
+          brew install ffmpeg dylibbundler
+          cp "$(brew --prefix ffmpeg)/bin/ffmpeg" ./ffmpeg
+          cp "$(brew --prefix ffmpeg)/bin/ffprobe" ./ffprobe
+          chmod +w ffmpeg ffprobe
+          mkdir -p libs
+          dylibbundler -b -cd -of -x ./ffmpeg -d ./libs -p '@executable_path/libs/'
+          dylibbundler -b -cd -of -x ./ffprobe -d ./libs -p '@executable_path/libs/'
+
+      - name: Build with PyInstaller
+        run: |
+          add_args=(--add-binary "ffmpeg:." --add-binary "ffprobe:.")
+          for f in libs/*; do
+            add_args+=(--add-binary "$f:libs")
+          done
+          pyinstaller --onefile --name CaptionExtractor "${add_args[@]}" python/extract_captions.py
+
+      - name: Package CLI for merge
+        run: |
+          mv dist/CaptionExtractor CaptionExtractor-cli-arm64
+          chmod +x CaptionExtractor-cli-arm64
+          tar -czf mac-cli-arm64.tar.gz CaptionExtractor-cli-arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-cli-arm64
+          path: mac-cli-arm64.tar.gz
+
+  build-macos-app:
+    needs: [build-macos-x86_64, build-macos-arm64]
+    runs-on: macos-13
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-cli-x86_64
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-cli-arm64
+
+      - name: Assemble universal droplet .app
         run: |
           # A plain Unix executable in Contents/MacOS has no Apple Event
           # handler, so Finder drag-and-drop (which delivers dropped files
           # as an "open documents" Apple Event, not argv) silently does
-          # nothing. Wrap the real CLI binary in an AppleScript droplet,
+          # nothing. Wrap the real CLI binaries in an AppleScript droplet,
           # which macOS gives a working Apple Event handler for free, and
-          # have it forward the dropped paths to the CLI as argv.
-          mkdir -p dist/clibin
-          mv dist/CaptionExtractor dist/clibin/CaptionExtractor-cli
-          chmod +x dist/clibin/CaptionExtractor-cli
+          # have it forward the dropped paths as argv to whichever CLI
+          # binary matches the Mac's own CPU architecture.
+          tar -xzf mac-cli-x86_64.tar.gz
+          tar -xzf mac-cli-arm64.tar.gz
+          chmod +x CaptionExtractor-cli-x86_64 CaptionExtractor-cli-arm64
 
           cat > droplet.applescript << 'EOF'
+          on cliPath()
+          	set cliDir to (POSIX path of (path to me)) & "Contents/Resources/"
+          	set arch to do shell script "uname -m"
+          	if arch is "arm64" then
+          		return cliDir & "CaptionExtractor-cli-arm64"
+          	else
+          		return cliDir & "CaptionExtractor-cli-x86_64"
+          	end if
+          end cliPath
+
           on open theFiles
-          	set cliPath to (POSIX path of (path to me)) & "Contents/Resources/CaptionExtractor-cli"
           	set argStr to ""
           	repeat with f in theFiles
           		set argStr to argStr & " " & quoted form of (POSIX path of f)
           	end repeat
-          	do shell script quoted form of cliPath & argStr
+          	do shell script quoted form of cliPath() & argStr
           end open
 
           on run
-          	set cliPath to (POSIX path of (path to me)) & "Contents/Resources/CaptionExtractor-cli"
-          	do shell script quoted form of cliPath
+          	do shell script quoted form of cliPath()
           end run
           EOF
 
+          mkdir -p dist
           osacompile -o "dist/CaptionExtractor.app" droplet.applescript
-          cp dist/clibin/CaptionExtractor-cli "dist/CaptionExtractor.app/Contents/Resources/CaptionExtractor-cli"
-          chmod +x "dist/CaptionExtractor.app/Contents/Resources/CaptionExtractor-cli"
+          cp CaptionExtractor-cli-x86_64 "dist/CaptionExtractor.app/Contents/Resources/CaptionExtractor-cli-x86_64"
+          cp CaptionExtractor-cli-arm64 "dist/CaptionExtractor.app/Contents/Resources/CaptionExtractor-cli-arm64"
+          chmod +x "dist/CaptionExtractor.app/Contents/Resources/CaptionExtractor-cli-x86_64" "dist/CaptionExtractor.app/Contents/Resources/CaptionExtractor-cli-arm64"
 
           echo "Drag a video file onto CaptionExtractor.app to extract its captions." > "dist/How to use.txt"
           tar -czf CaptionExtractor-Python-Mac.tar.gz -C dist "CaptionExtractor.app" "How to use.txt"
@@ -129,7 +212,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [build-windows, build-macos]
+    needs: [build-windows, build-macos-app]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
